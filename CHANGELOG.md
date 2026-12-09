@@ -6,8 +6,8 @@ This file is used to list changes made in each version of the aws-parallelcluste
 3.16.4
 ------
 
-**CHANGES**
-- There were no changes for this version.
+**BUG FIXES**
+- Fix compute nodes with more than 10 network interfaces each failing to launch in large numbers at once.
 
 3.16.3
 ------
@@ -15,7 +15,6 @@ This file is used to list changes made in each version of the aws-parallelcluste
 **BUG FIXES**
 - Fix dynamic nodes getting stuck in `COMPLETING` state indefinitely, holding their jobs, when the backing instance
   of a node with jobs is terminated and its private IP is reused by another compute node.
-- Fix compute nodes with more than 10 network interfaces each failing to launch in large numbers at once.
 
 3.16.2
 ------
