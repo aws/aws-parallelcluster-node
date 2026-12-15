@@ -7,7 +7,8 @@ This file is used to list changes made in each version of the aws-parallelcluste
 ------
 
 **BUG FIXES**
-- Fix compute nodes with more than 10 network interfaces each failing to launch in large numbers at once.
+- Fix compute nodes with many network interfaces failing to launch in large numbers, by halving the RunInstances
+  batch size and retrying when EC2 rejects a request for exceeding its network interface limit.
 
 3.16.3
 ------
