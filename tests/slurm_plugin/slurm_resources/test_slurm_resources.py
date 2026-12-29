@@ -18,6 +18,7 @@ from slurm_plugin.slurm_resources import (
     DynamicNode,
     EC2InstanceHealthState,
     InvalidNodenameError,
+    JobOversubscribe,
     MissingInstance,
     SlurmPartition,
     SlurmResumeJob,
@@ -719,6 +720,40 @@ def test_slurm_node_is_state_healthy(
 
 
 @pytest.mark.parametrize(
+    "node, is_being_replaced, expected_warning",
+    [
+        pytest.param(
+            StaticNode("queue-st-c5xlarge-1", "some_ip", "hostname", "DOWN+CLOUD+MAINTENANCE+RESERVED", "queue"),
+            False,
+            "node queue-st-c5xlarge-1(some_ip) in DOWN and not within the replacement protection window",
+            id="down_without_protection_window",
+        ),
+        pytest.param(
+            StaticNode("queue-st-c5xlarge-1", "some_ip", "hostname", "IDLE+CLOUD+DRAIN", "queue"),
+            False,
+            "node queue-st-c5xlarge-1(some_ip) in DRAINED and not within the replacement protection window",
+            id="drained_without_protection_window",
+        ),
+        pytest.param(
+            StaticNode("queue-st-c5xlarge-1", "some_ip", "hostname", "DOWN+CLOUD+MAINTENANCE+RESERVED", "queue"),
+            True,
+            None,
+            id="down_within_protection_window_not_warned",
+        ),
+    ],
+)
+def test_slurm_node_state_unhealthy_reason_is_logged(node, is_being_replaced, expected_warning, caplog):
+    """An unhealthy state is reported together with the fact that the node is not protected from replacement."""
+    caplog.set_level(logging.WARNING)
+    node.is_being_replaced = is_being_replaced
+    node.is_state_healthy(consider_drain_as_unhealthy=True, consider_down_as_unhealthy=True)
+    if expected_warning:
+        assert_that(caplog.text).contains(expected_warning, node.state_string)
+    else:
+        assert_that(caplog.text).is_empty()
+
+
+@pytest.mark.parametrize(
     "node, instance, max_count, count_map, is_static_nodes_in_replacement, is_replacement_timeout, "
     "bootstrap_failure_messages, is_failing_health_check, is_node_bootstrap_failure",
     [
@@ -756,7 +791,10 @@ def test_slurm_node_is_state_healthy(
             True,
         ),
         (
-            DynamicNode("queue1-dy-c5xlarge-1", "ip-1", "hostname", "DOWN+CLOUD+POWERED_DOWN+NOT_RESPONDING", "queue1"),
+            # When ResumeTimeout fires on a cloud node under power_save, Slurm clears
+            # NODE_STATE_NO_RESPOND before setting the node DOWN+CLOUD+POWERED_DOWN.
+            # See slurm/src/slurmctld/power_save.c (_do_power_work).
+            DynamicNode("queue1-dy-c5xlarge-1", "ip-1", "hostname", "DOWN+CLOUD+POWERED_DOWN", "queue1"),
             EC2Instance("id-1", "ip-1", "hostname", {"ip-1"}, "launch_time"),
             0,
             {},
@@ -1214,6 +1252,37 @@ def test_slurm_node_is_powering_down_with_nodeaddr(node, expected_result):
             {"queue1-st-c5xlarge-1": MissingInstance("queue1-st-c5xlarge-1", "ip-1", 1)},
             True,
         ),
+        (
+            # Node of GitHub issue #7671: nodeaddr reset to the node name, InstanceId of a terminated instance
+            DynamicNode(
+                "node-dy-c5xlarge-1",
+                "node-dy-c5xlarge-1",
+                "hostname",
+                "IDLE+CLOUD+COMPLETING+POWER_DOWN",
+                "node",
+                instance_id="i-1",
+            ),
+            None,
+            0,
+            {},
+            {},
+            False,
+        ),
+        (
+            DynamicNode(
+                "node-dy-c5xlarge-1",
+                "node-dy-c5xlarge-1",
+                "hostname",
+                "IDLE+CLOUD+POWERING_DOWN",
+                "node",
+                instance_id="i-1",
+            ),
+            None,
+            0,
+            {},
+            {},
+            True,
+        ),
     ],
     ids=[
         "static_no_backing_zero_max_count",
@@ -1224,6 +1293,8 @@ def test_slurm_node_is_powering_down_with_nodeaddr(node, expected_result):
         "static_no_backing_with_count_exceeded",
         "static_backed_with_count_exceeded",
         "static_no_backing_count_not_exceeded_with_wrong_ip",
+        "dynamic_nodeaddr_reset_with_instance_id_no_backing",
+        "dynamic_powering_down_with_instance_id_no_backing",
     ],
 )
 def test_slurm_node_is_backing_instance_valid(node, instance, max_count, count_map, final_map, expected_result):
@@ -1238,6 +1309,69 @@ def test_slurm_node_is_backing_instance_valid(node, instance, max_count, count_m
         assert_that(count_map[node.name].count).is_equal_to(final_map.get(node.name, None).count)
         assert_that(count_map[node.name].ip).is_equal_to(final_map.get(node.name, None).ip)
         assert_that(count_map[node.name].ip).is_equal_to(node.nodeaddr)
+
+
+@pytest.mark.parametrize(
+    "node, expected_result",
+    [
+        (DynamicNode("queue1-dy-c5xlarge-1", "ip-1", "hostname", "MIXED+CLOUD", "queue1"), True),
+        (
+            DynamicNode(
+                "queue1-dy-c5xlarge-1",
+                "queue1-dy-c5xlarge-1",
+                "hostname",
+                "IDLE+CLOUD+COMPLETING+POWER_DOWN",
+                "queue1",
+                instance_id="i-1",
+            ),
+            True,
+        ),
+        (
+            DynamicNode(
+                "queue1-dy-c5xlarge-1",
+                "queue1-dy-c5xlarge-1",
+                "hostname",
+                "IDLE+CLOUD+POWERING_DOWN",
+                "queue1",
+                instance_id="i-1",
+            ),
+            False,
+        ),
+        (
+            DynamicNode(
+                "queue1-dy-c5xlarge-1",
+                "queue1-dy-c5xlarge-1",
+                "hostname",
+                "IDLE+CLOUD+POWERED_DOWN",
+                "queue1",
+                instance_id="i-1",
+            ),
+            False,
+        ),
+        (
+            DynamicNode(
+                "queue1-dy-c5xlarge-1", "queue1-dy-c5xlarge-1", "hostname", "IDLE+CLOUD+POWERED_DOWN", "queue1"
+            ),
+            False,
+        ),
+        (
+            DynamicNode(
+                "queue1-dy-c5xlarge-1", "queue1-dy-c5xlarge-1", "hostname", "MIXED+CLOUD+POWERING_UP", "queue1"
+            ),
+            False,
+        ),
+    ],
+    ids=[
+        "nodeaddr_set",
+        "nodeaddr_reset_with_instance_id",
+        "powering_down_with_instance_id",
+        "powered_down_with_instance_id",
+        "powered_down",
+        "powering_up_before_resume",
+    ],
+)
+def test_slurm_node_is_instance_expected(node, expected_result):
+    assert_that(node.is_instance_expected()).is_equal_to(expected_result)
 
 
 @pytest.mark.parametrize(
@@ -1491,7 +1625,7 @@ def test_get_node_list(nodenames, expected_node_list, expected_exception):
 
 class TestSlurmJob:
     @pytest.mark.parametrize(
-        "job_json, expected_nodes_alloc, expected_nodes_resume, expected_is_exclusive, expected_exception",
+        "job_json, expected_nodes_alloc, expected_nodes_resume, expected_oversubscribe, expected_exception",
         [
             (
                 {
@@ -1506,7 +1640,7 @@ class TestSlurmJob:
                 },
                 ["queue1-st-c5xlarge-1", "queue1-st-c5xlarge-3", "queue1-st-c5xlarge-4", "queue1-st-c5xlarge-5"],
                 ["queue1-st-c5xlarge-7", "queue1-st-c5xlarge-8"],
-                True,
+                JobOversubscribe.NO,
                 False,
             ),
             (
@@ -1522,7 +1656,7 @@ class TestSlurmJob:
                 },
                 ["queue1-st-c5xlarge-1", "queue1-st-c5xlarge-3", "queue1-st-c5xlarge-4", "queue1-st-c5xlarge-5"],
                 ["queue1-st-c5xlarge-7", "queue1-st-c5xlarge-8"],
-                False,
+                JobOversubscribe.YES,
                 False,
             ),
             (
@@ -1570,13 +1704,51 @@ class TestSlurmJob:
                 },
                 ["queue1-st-c5xlarge-1"],
                 ["queue1-st-c5xlarge-1"],
+                JobOversubscribe.OK,
                 False,
+            ),
+            # Slurm 26.05 adds exclusive and priority
+            (
+                {
+                    "exclusive": "NODE",
+                    "extra": None,
+                    "job_id": 140816,
+                    "priority": 1,
+                    "features": None,
+                    "nodes_alloc": "queue1-st-c5xlarge-1",
+                    "nodes_resume": "queue1-st-c5xlarge-1",
+                    "oversubscribe": "NO",
+                    "partition": "cloud_exclusive",
+                    "reservation": None,
+                },
+                ["queue1-st-c5xlarge-1"],
+                ["queue1-st-c5xlarge-1"],
+                JobOversubscribe.NO,
+                False,
+            ),
+            # Fields a future Slurm adds to the Resume File must not break the resume
+            (
+                {
+                    "exclusive": "TOPO",
+                    "extra": None,
+                    "job_id": 140816,
+                    "features": None,
+                    "nodes_alloc": "queue1-st-c5xlarge-1",
+                    "nodes_resume": "queue1-st-c5xlarge-1",
+                    "oversubscribe": "NO",
+                    "partition": "cloud",
+                    "reservation": None,
+                    "field_added_by_a_future_slurm": "value",
+                },
+                ["queue1-st-c5xlarge-1"],
+                ["queue1-st-c5xlarge-1"],
+                JobOversubscribe.NO,
                 False,
             ),
         ],
     )
     def test_slurm_job(
-        self, job_json, expected_nodes_alloc, expected_nodes_resume, expected_is_exclusive, expected_exception
+        self, job_json, expected_nodes_alloc, expected_nodes_resume, expected_oversubscribe, expected_exception
     ):
         if expected_exception:
             with pytest.raises(InvalidNodenameError):
@@ -1585,7 +1757,9 @@ class TestSlurmJob:
             job = SlurmResumeJob(**job_json)
             assert_that(job.nodes_alloc).is_equal_to(expected_nodes_alloc)
             assert_that(job.nodes_resume).is_equal_to(expected_nodes_resume)
-            assert_that(job.is_exclusive()).is_equal_to(expected_is_exclusive)
+            assert_that(job.oversubscribe).is_equal_to(expected_oversubscribe)
+            assert_that(job.exclusive).is_equal_to(job_json.get("exclusive"))
+            assert_that(job.priority).is_equal_to(job_json.get("priority"))
 
     @pytest.mark.parametrize(
         "jobs_json, expected_equal",
@@ -1751,7 +1925,9 @@ class TestSlurmJob:
                 "partition='cloud_exclusive', "
                 "reservation=None, "
                 "features=None, "
-                "extra=None)",
+                "extra=None, "
+                "exclusive=None, "
+                "priority=None)",
             ),
         ],
     )

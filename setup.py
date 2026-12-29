@@ -32,8 +32,8 @@ console_scripts = [
     "clustermgtd = slurm_plugin.clustermgtd:main",
     "computemgtd = slurm_plugin.computemgtd:main",
 ]
-version = "3.15.0"
-requires = ["boto3>=1.7.55", "retrying>=1.3.3"]
+version = "3.17.0"
+requires = ["boto3>=1.7.55", "retrying>=1.3.3", "setuptools"]
 
 setup(
     name="aws-parallelcluster-node",
@@ -41,10 +41,10 @@ setup(
     author="Amazon Web Services",
     description="aws-parallelcluster-node provides the scripts for an AWS ParallelCluster node.",
     url="https://github.com/aws/aws-parallelcluster-node",
-    license="Apache License 2.0",
+    license="Apache-2.0",
     packages=find_packages("src", exclude=["tests"]),
     package_dir={"": "src"},
-    python_requires=">=3.9",
+    python_requires=">=3.14",
     install_requires=requires,
     entry_points=dict(console_scripts=console_scripts),
     zip_safe=False,
@@ -58,6 +58,5 @@ setup(
         "Environment :: Console",
         "Programming Language :: Python",
         "Topic :: Scientific/Engineering",
-        "License :: OSI Approved :: Apache Software License",
     ],
 )

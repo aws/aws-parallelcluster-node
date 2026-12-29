@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     name: DepCheck
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v7
       - name: Dependency Check
         uses: dependency-check/Dependency-Check_Action@main
         with:
@@ -26,47 +26,27 @@ jobs:
       matrix:
         os: [ubuntu-latest]
         name:
-          - Python 3.9 Tests
-          - Python 3.10 Tests
-          - Python 3.11 Tests
-          - Python 3.12 Tests
-          - Python 3.13 Tests
-          - Python 3.12 Tests Coverage
+          - Python 3.14 Tests
+          - Python 3.14 Tests Coverage
           - Code Checks
         include:
-          - name: Python 3.9 Tests
-            python: 3.9
+          - name: Python 3.14 Tests
+            python: '3.14'
             toxdir: cli
-            toxenv: py39-nocov
-          - name: Python 3.10 Tests
-            python: '3.10'
+            toxenv: py314-nocov
+          - name: Python 3.14 Tests Coverage
+            python: '3.14'
             toxdir: cli
-            toxenv: py310-nocov
-          - name: Python 3.11 Tests
-            python: '3.11'
-            toxdir: cli
-            toxenv: py311-nocov
-          - name: Python 3.12 Tests
-            python: '3.12'
-            toxdir: cli
-            toxenv: py312-nocov
-          - name: Python 3.13 Tests
-            python: '3.13'
-            toxdir: cli
-            toxenv: py313-nocov
-          - name: Python 3.12 Tests Coverage
-            python: 3.12
-            toxdir: cli
-            toxenv: py312-cov
+            toxenv: py314-cov
           - name: Code Checks
-            python: 3.12
+            python: '3.14'
             toxdir: cli
             toxenv: code-linters
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
       - name: Setup Python
-        uses: actions/setup-python@v2
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: Install Tox and any other packages
@@ -74,7 +54,7 @@ jobs:
       - name: Run Tox
         run: tox -e ${{ matrix.toxenv }}
       - name: Upload code coverage report to Codecov
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v7
         if: ${{ endsWith(matrix.toxenv, '-cov') }}
         with:
           files: coverage.xml
@@ -84,7 +64,7 @@ jobs:
     name: Shellcheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
       - name: Run ShellCheck
         uses: ludeeus/action-shellcheck@master
         with:

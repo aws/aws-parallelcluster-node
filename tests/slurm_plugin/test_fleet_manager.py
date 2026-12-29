@@ -17,6 +17,9 @@ import pytest
 from assertpy import assert_that
 from botocore.exceptions import ClientError
 from slurm_plugin.fleet_manager import (
+    INSTANCE_INFO_RETRIEVAL_MAX_BACKOFF,
+    INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT,
+    POOL_LEVEL_ERROR_CODES,
     Ec2CreateFleetManager,
     EC2Instance,
     Ec2RunInstancesManager,
@@ -25,6 +28,54 @@ from slurm_plugin.fleet_manager import (
 )
 
 from tests.common import FLEET_CONFIG, MockedBoto3Request
+
+UNFULFILLED_OVERRIDE = {
+    "ErrorCode": "UnfulfillableCapacity",
+    "ErrorMessage": "Failed to fulfill capacity. Please review errors in the response.",
+}
+UNSUPPORTED_ERROR = {"ErrorCode": "Unsupported", "ErrorMessage": "Not supported in this AZ."}
+MIN_TARGET_CAPACITY_ERROR = {
+    "ErrorCode": "UnfulfillableCapacity",
+    "ErrorMessage": "Unable to fulfill request due to MinTargetCapacity constraints. Please adjust your request.",
+}
+THROTTLING_ERROR = {"ErrorCode": "RequestLimitExceeded", "ErrorMessage": "Request limit exceeded."}
+VCPU_LIMIT_ERROR = {"ErrorCode": "VcpuLimitExceeded", "ErrorMessage": "vCPU limit"}
+SUBNET_FULL_ERROR = {"ErrorCode": "InsufficientFreeAddressesInSubnet", "ErrorMessage": "Not enough free addresses."}
+
+
+def _raises_launch_error(err_list):
+    """Mirror when _launch_instances turns a CreateFleet response with no instances into an exception."""
+    return bool(err_list)
+
+
+def _expected_launch_error_code(err_list):
+    """Mirror which error _launch_instances reports: a non pool-level cause beats throttling, which beats the rest."""
+    real_errors = [err for err in err_list if err != UNFULFILLED_OVERRIDE] or err_list
+    throttling = next((err for err in real_errors if err["ErrorCode"] == "RequestLimitExceeded"), None)
+    if throttling:
+        blocking = next(
+            (
+                err
+                for err in real_errors
+                if err["ErrorCode"] != "RequestLimitExceeded" and err["ErrorCode"] not in POOL_LEVEL_ERROR_CODES
+            ),
+            None,
+        )
+        return (blocking or throttling)["ErrorCode"]
+    return real_errors[0]["ErrorCode"]
+
+
+def _expected_describe_attempts(timeout):
+    """Compute DescribeInstances attempts for a never-converging instance, mirroring _get_instances_info."""
+    attempts = 0
+    elapsed_backoff = 0
+    while True:
+        attempts += 1
+        base_backoff = min(0.3 * 2**attempts, INSTANCE_INFO_RETRIEVAL_MAX_BACKOFF)
+        if elapsed_backoff + base_backoff > timeout:
+            break
+        elapsed_backoff += base_backoff
+    return attempts
 
 
 @pytest.fixture()
@@ -720,6 +771,31 @@ class TestEc2CreateFleetManager:
                 ],
                 [],
             ),
+            # create-fleet - throttling reported together with one generic error per override
+            (
+                test_on_demand_params,
+                [
+                    MockedBoto3Request(
+                        method="create_fleet",
+                        response={
+                            "Instances": [],
+                            "Errors": [
+                                {"ErrorCode": "RequestLimitExceeded", "ErrorMessage": "Request limit exceeded."},
+                            ]
+                            + [
+                                {
+                                    "ErrorCode": "UnfulfillableCapacity",
+                                    "ErrorMessage": "Failed to fulfill capacity. Please review errors in the response.",
+                                }
+                            ]
+                            * 35,
+                            "ResponseMetadata": {"RequestId": "37633199-bcc6-4a88-89e3-89d859d76096"},
+                        },
+                        expected_params=test_on_demand_params,
+                    ),
+                ],
+                [],
+            ),
         ],
         ids=[
             "fleet_spot",
@@ -728,6 +804,7 @@ class TestEc2CreateFleetManager:
             "fleet_capacity_block",
             "fleet_throttling",
             "fleet_multiple_errors",
+            "fleet_throttling_with_generic_errors",
         ],
     )
     def test_launch_instances(
@@ -750,10 +827,12 @@ class TestEc2CreateFleetManager:
             with pytest.raises(Exception) as e:
                 fleet_manager._launch_instances(launch_params)
                 assert isinstance(e, ClientError)
-        elif len(expected_assigned_nodes) == 0 and len(mocked_boto3_request[0].response.get("Errors")) == 1:
+        elif not expected_assigned_nodes and _raises_launch_error(mocked_boto3_request[0].response.get("Errors", [])):
             with pytest.raises(LaunchInstancesError) as e:
                 fleet_manager._launch_instances(launch_params)
-                assert isinstance(e, LaunchInstancesError)
+            assert_that(e.value.code).is_equal_to(
+                _expected_launch_error_code(mocked_boto3_request[0].response.get("Errors"))
+            )
         else:
             assigned_nodes = fleet_manager._launch_instances(launch_params)
             assert_that(assigned_nodes.get("Instances", [])).is_equal_to(expected_assigned_nodes)
@@ -1129,12 +1208,87 @@ class TestEc2CreateFleetManager:
         mocker.patch("time.sleep")
         boto3_stubber("ec2", mocked_boto3_request)
         # run test
+        # A 10s retrieval timeout bounds the never-converging cases to exactly 5 DescribeInstances attempts,
+        # matching the number of mocked responses, while leaving room for the converging cases to succeed.
         fleet_manager = FleetManagerFactory.get_manager(
-            "hit", "region", "boto3_config", FLEET_CONFIG, "queue2", "fleet-ondemand", True, {}, {}
+            "hit",
+            "region",
+            "boto3_config",
+            FLEET_CONFIG,
+            "queue2",
+            "fleet-ondemand",
+            True,
+            {},
+            {},
+            instance_info_retrieval_timeout=10,
         )
 
         complete_instances, partial_instance_ids = fleet_manager._get_instances_info(instance_ids)
         assert_that(expected_result).is_equal_to((complete_instances, partial_instance_ids))
+
+    def test_instance_info_retrieval_timeout_default(self):
+        # Default timeout is wired through the factory into the CreateFleet manager
+        fleet_manager = FleetManagerFactory.get_manager(
+            "hit", "region", "boto3_config", FLEET_CONFIG, "queue2", "fleet-ondemand", True, {}, {}
+        )
+        assert_that(fleet_manager._instance_info_retrieval_timeout).is_equal_to(INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT)
+
+    def test_instance_info_retrieval_timeout_override(self):
+        # A custom timeout is propagated through the factory into the CreateFleet manager
+        fleet_manager = FleetManagerFactory.get_manager(
+            "hit",
+            "region",
+            "boto3_config",
+            FLEET_CONFIG,
+            "queue2",
+            "fleet-ondemand",
+            True,
+            {},
+            {},
+            instance_info_retrieval_timeout=240,
+        )
+        assert_that(fleet_manager._instance_info_retrieval_timeout).is_equal_to(240)
+
+    @pytest.mark.parametrize(
+        ("instance_info_retrieval_timeout", "expected_describe_calls"),
+        [
+            # never-converging instance -> attempts bounded by the timeout budget (capped per-attempt backoff)
+            (10, _expected_describe_attempts(10)),
+            (1, _expected_describe_attempts(1)),
+            (
+                INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT,
+                _expected_describe_attempts(INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT),
+            ),
+        ],
+        ids=["timeout_10s", "timeout_1s", "timeout_default"],
+    )
+    def test_get_instances_info_retry_count_scales_with_timeout(
+        self, mocker, instance_info_retrieval_timeout, expected_describe_calls
+    ):
+        # Patch sleep so the test runs instantly and stub the EC2 describe to always return incomplete info.
+        mocker.patch("time.sleep")
+        fleet_manager = FleetManagerFactory.get_manager(
+            "hit",
+            "region",
+            "boto3_config",
+            FLEET_CONFIG,
+            "queue2",
+            "fleet-ondemand",
+            True,
+            {},
+            {},
+            instance_info_retrieval_timeout=instance_info_retrieval_timeout,
+        )
+        # Always-incomplete response keeps the instance in partial_instance_ids, forcing retries until timeout.
+        retrieve_mock = mocker.patch.object(
+            fleet_manager, "_retrieve_instances_info_from_ec2", return_value=([], ["i-12345"])
+        )
+
+        instances, partial_instance_ids = fleet_manager._get_instances_info(["i-12345"])
+
+        assert_that(instances).is_empty()
+        assert_that(partial_instance_ids).is_equal_to(["i-12345"])
+        assert_that(retrieve_mock.call_count).is_equal_to(expected_describe_calls)
 
     @pytest.mark.parametrize(
         ("instance_ids", "mocked_boto3_request", "expected_result"),
@@ -1236,3 +1390,138 @@ class TestFleetManager:
 
         fleet_manager._evaluate_launch_params.assert_called_once_with(count)
         fleet_manager._launch_instances.assert_called_once()
+
+    def test_launch_ec2_instances_retries_on_throttling(self, mocker):
+        """Verify CreateFleet throttling is retried, also when the response carries one error per override."""
+        mocker.patch("time.sleep")
+        fleet_manager = FleetManagerFactory.get_manager(
+            "hit", "region", "boto3_config", FLEET_CONFIG, "queue2", "fleet-ondemand", True, {}, {}
+        )
+        mocker.patch.object(fleet_manager, "_evaluate_launch_params", return_value={})
+        launched_instance_info = {
+            "InstanceId": "i-12345",
+            "PrivateIpAddress": "ip-1",
+            "PrivateDnsName": "hostname",
+            "LaunchTime": datetime(2020, 1, 1, tzinfo=timezone.utc),
+            "NetworkInterfaces": [
+                {"Attachment": {"DeviceIndex": 0, "NetworkCardIndex": 0}, "PrivateIpAddress": "ip-1"},
+            ],
+        }
+        mocker.patch.object(
+            fleet_manager,
+            "_get_instances_info",
+            side_effect=lambda instance_ids: ([launched_instance_info] if instance_ids else [], []),
+        )
+        throttled_response = {
+            "Instances": [],
+            "Errors": [{"ErrorCode": "RequestLimitExceeded", "ErrorMessage": "Request limit exceeded."}]
+            + [
+                {
+                    "ErrorCode": "UnfulfillableCapacity",
+                    "ErrorMessage": "Failed to fulfill capacity. Please review errors in the response.",
+                }
+            ]
+            * 35,
+            "ResponseMetadata": {"RequestId": "1234-abcde"},
+        }
+        create_fleet = mocker.patch(
+            "slurm_plugin.fleet_manager.create_fleet",
+            side_effect=[throttled_response, {"Instances": [{"InstanceIds": ["i-12345"]}]}],
+        )
+
+        launched = fleet_manager.launch_ec2_instances(1)
+
+        assert_that(create_fleet.call_count).is_equal_to(2)
+        assert_that(launched).is_length(1)
+
+    def test_launch_ec2_instances_does_not_retry_throttling_with_a_blocking_error(self, mocker):
+        """A cause that fails every pool alike is reported instead of waiting for the rate limit to refill."""
+        mocker.patch("time.sleep")
+        fleet_manager = FleetManagerFactory.get_manager(
+            "hit", "region", "boto3_config", FLEET_CONFIG, "queue2", "fleet-ondemand", True, {}, {}
+        )
+        mocker.patch.object(fleet_manager, "_evaluate_launch_params", return_value={})
+        mocker.patch.object(fleet_manager, "_get_instances_info", return_value=([], []))
+        create_fleet = mocker.patch(
+            "slurm_plugin.fleet_manager.create_fleet",
+            return_value={
+                "Instances": [],
+                "Errors": [THROTTLING_ERROR, VCPU_LIMIT_ERROR] + [UNFULFILLED_OVERRIDE] * 34,
+                "ResponseMetadata": {"RequestId": "1234-abcde"},
+            },
+        )
+
+        with pytest.raises(LaunchInstancesError) as e:
+            fleet_manager.launch_ec2_instances(1)
+
+        assert_that(e.value.code).is_equal_to("VcpuLimitExceeded")
+        assert_that(create_fleet.call_count).is_equal_to(1)
+
+    @pytest.mark.parametrize(
+        ("err_list", "expected_error_code"),
+        [
+            # The real cause is reported even though every other override adds an entry pointing back at it.
+            ([UNSUPPORTED_ERROR] + [UNFULFILLED_OVERRIDE] * 35, "Unsupported"),
+            # The entries pointing at the real cause carry no order guarantee.
+            ([UNFULFILLED_OVERRIDE] * 35 + [UNSUPPORTED_ERROR], "Unsupported"),
+            # UnfulfillableCapacity messages other than that one do describe a cause and are kept.
+            ([MIN_TARGET_CAPACITY_ERROR] + [UNFULFILLED_OVERRIDE] * 35, "UnfulfillableCapacity"),
+            # A single override is unaffected, whatever the entry says.
+            ([UNFULFILLED_OVERRIDE], "UnfulfillableCapacity"),
+            ([MIN_TARGET_CAPACITY_ERROR], "UnfulfillableCapacity"),
+            # Nothing to prefer: report the first entry rather than let a hardcoded code be recorded.
+            ([UNFULFILLED_OVERRIDE] * 36, "UnfulfillableCapacity"),
+            ([UNSUPPORTED_ERROR, {"ErrorCode": "VcpuLimitExceeded", "ErrorMessage": "vCPU limit"}], "Unsupported"),
+            # Throttling is retried when every other cause is confined to a pool: other pools can serve the batch.
+            ([THROTTLING_ERROR, UNSUPPORTED_ERROR] + [UNFULFILLED_OVERRIDE] * 34, "RequestLimitExceeded"),
+            ([THROTTLING_ERROR, SUBNET_FULL_ERROR], "RequestLimitExceeded"),
+            (
+                [THROTTLING_ERROR, {"ErrorCode": "VolumeTypeNotAvailableInZone", "ErrorMessage": "io2"}],
+                "RequestLimitExceeded",
+            ),
+            # Any other cause would fail the retry on every pool alike, so it is reported instead of the throttling.
+            ([THROTTLING_ERROR, VCPU_LIMIT_ERROR] + [UNFULFILLED_OVERRIDE] * 34, "VcpuLimitExceeded"),
+            ([UNFULFILLED_OVERRIDE] * 34 + [VCPU_LIMIT_ERROR, THROTTLING_ERROR], "VcpuLimitExceeded"),
+            ([THROTTLING_ERROR, UNSUPPORTED_ERROR, VCPU_LIMIT_ERROR], "VcpuLimitExceeded"),
+            ([THROTTLING_ERROR, {"ErrorCode": "SomeFutureCode", "ErrorMessage": "?"}], "SomeFutureCode"),
+            # An empty error list is the only case left to the caller, which records insufficient capacity.
+            ([], None),
+        ],
+        ids=[
+            "real_cause_first",
+            "real_cause_last",
+            "min_target_capacity_kept",
+            "single_override_unfulfilled",
+            "single_override_min_target_capacity",
+            "only_unfulfilled_overrides",
+            "two_real_causes",
+            "throttling_retried_with_capacity_error",
+            "throttling_retried_with_subnet_error",
+            "throttling_retried_with_az_volume_type_error",
+            "quota_error_blocks_retry",
+            "quota_error_blocks_retry_any_order",
+            "first_non_pool_error_reported",
+            "unknown_code_blocks_retry",
+            "no_errors_reported",
+        ],
+    )
+    def test_launch_instances_reports_the_cause_among_unfulfilled_overrides(
+        self, mocker, err_list, expected_error_code
+    ):
+        """An entry is added per override that was not fulfilled; only a real cause is worth reporting."""
+        fleet_manager = FleetManagerFactory.get_manager(
+            "hit", "region", "boto3_config", FLEET_CONFIG, "queue2", "fleet-ondemand", False, {}, {}
+        )
+        mocker.patch.object(fleet_manager, "_evaluate_launch_params", return_value={})
+        mocker.patch.object(fleet_manager, "_get_instances_info", return_value=([], []))
+        mocker.patch(
+            "slurm_plugin.fleet_manager.create_fleet",
+            return_value={"Instances": [], "Errors": err_list, "ResponseMetadata": {"RequestId": "1234-abcde"}},
+        )
+
+        if expected_error_code:
+            with pytest.raises(LaunchInstancesError) as e:
+                fleet_manager._launch_instances({})
+            assert_that(e.value.code).is_equal_to(expected_error_code)
+        else:
+            assert_that(fleet_manager._launch_instances({})).is_equal_to({"Instances": []})

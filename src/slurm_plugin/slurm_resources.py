@@ -126,8 +126,16 @@ class SlurmResumeJob(SlurmJob):
         reservation="",
         features="",
         extra="",
+        exclusive=None,
+        priority=None,
+        **unknown_fields,
     ):
-        """Initialize Slurm job with attributes."""
+        """
+        Initialize Slurm job with attributes.
+
+        Slurm adds fields to the jobs of the Resume File over time (exclusive and priority in 26.05), so fields this
+        class does not know are ignored rather than rejected: rejecting them fails the resume of every node.
+        """
         super().__init__(
             job_id,
         )
@@ -139,9 +147,10 @@ class SlurmResumeJob(SlurmJob):
         self.reservation = reservation
         self.features = features
         self.extra = extra
-
-    def is_exclusive(self):
-        return self.oversubscribe == JobOversubscribe.NO
+        self.exclusive = exclusive
+        self.priority = priority
+        if unknown_fields:
+            logger.debug("Ignoring unknown fields of job %s in Slurm Resume File: %s", job_id, unknown_fields)
 
     def __eq__(self, other):
         """Compare 2 SlurmJob objects."""
@@ -203,7 +212,11 @@ class SlurmNode(metaclass=ABCMeta):
     SLURM_SCONTROL_POWER_UP_STATE = "POWERING_UP"
     SLURM_SCONTROL_ONLINE_STATES = {"IDLE+CLOUD", "MIXED+CLOUD", "ALLOCATED+CLOUD", "COMPLETING+CLOUD"}
     SLURM_SCONTROL_POWER_WITH_JOB_STATE = {"MIXED", "CLOUD", "POWERED_DOWN"}
-    SLURM_SCONTROL_RESUME_FAILED_STATE = {"DOWN", "CLOUD", "POWERED_DOWN", "NOT_RESPONDING"}
+    # In Slurm 25.11:
+    # When ResumeTimeout fires on a cloud node, Slurm explicitly clears NODE_STATE_NO_RESPOND (along with DRAIN,
+    # POWER_DOWN, POWERING_UP), adds POWERED_DOWN, and then set node to DOWN with reason "ResumeTimeout reached".
+    # The resulting state is therefore DOWN+CLOUD+POWERED_DOWN and does NOT include NOT_RESPONDING.
+    SLURM_SCONTROL_RESUME_FAILED_STATE = {"DOWN", "CLOUD", "POWERED_DOWN"}
     SLURM_SCONTROL_NODE_DOWN_NOT_RESPONDING_STATE = {"DOWN", "CLOUD", "NOT_RESPONDING"}
     # Due to a bug in Slurm a powered down node can enter IDLE+CLOUD+POWER_DOWN+POWERED_DOWN state
     SLURM_SCONTROL_POWER_STATES = [{"IDLE", "CLOUD", "POWERED_DOWN"}, {"IDLE", "CLOUD", "POWERED_DOWN", "POWER_DOWN"}]
@@ -239,6 +252,7 @@ class SlurmNode(metaclass=ABCMeta):
         slurmdstarttime: datetime = None,
         lastbusytime: datetime = None,
         reservation_name: str = None,
+        instance_id: str = None,
     ):
         """Initialize slurm node with attributes."""
         self.name = name
@@ -249,6 +263,7 @@ class SlurmNode(metaclass=ABCMeta):
         self.partitions = partitions.strip().split(",") if partitions else None
         self.reason = reason
         self.instance = instance
+        self.instance_id = instance_id
         self.slurmdstarttime = slurmdstarttime
         self.lastbusytime = lastbusytime
         self.reservation_name = reservation_name
@@ -437,19 +452,31 @@ class SlurmNode(metaclass=ABCMeta):
         # for example because of a short SuspendTimeout
         return self.is_nodeaddr_set() and (self.is_power() or self.is_powering_down())
 
+    def is_instance_expected(self):
+        """
+        Check if a slurm node is expected to be backed by an EC2 instance.
+
+        A node is expected to have an instance if its nodeaddr is set, or if its InstanceId is set and the node is
+        not powering down or powered down. The InstanceId still identifies the node's instance after the nodeaddr
+        has been reset to the node name, until Slurm clears it when the node reaches POWERED_DOWN.
+        """
+        return self.is_nodeaddr_set() or (
+            bool(self.instance_id) and not (self.is_powering_down() or self.is_powered_down())
+        )
+
     def is_backing_instance_valid(
         self,
         ec2_instance_missing_max_count,
         nodes_without_backing_instance_count_map: dict[str, MissingInstance],
         log_warn_if_unhealthy=True,
     ):
-        """Check if a slurm node's addr is set, it points to a valid instance in EC2."""
+        """Check if a slurm node expected to be backed by an instance points to a valid instance in EC2."""
         # Perform this logic only once and return the result thereafter
         if self.ec2_backing_instance_valid is not None:
             return self.ec2_backing_instance_valid
         # Set ec2_backing_instance_valid to True since it will be the result most often
         self.ec2_backing_instance_valid = True
-        if self.is_nodeaddr_set() and not self.instance:
+        if self.is_instance_expected() and not self.instance:
             if log_warn_if_unhealthy:
                 logger.warning(
                     "Node state check: no corresponding instance in EC2 for node %s, node state: %s",
@@ -529,6 +556,7 @@ class StaticNode(SlurmNode):
         slurmdstarttime=None,
         lastbusytime=None,
         reservation_name=None,
+        instance_id=None,
     ):
         """Initialize slurm node with attributes."""
         super().__init__(
@@ -542,6 +570,7 @@ class StaticNode(SlurmNode):
             slurmdstarttime,
             lastbusytime=lastbusytime,
             reservation_name=reservation_name,
+            instance_id=instance_id,
         )
 
     def is_healthy(
@@ -581,20 +610,30 @@ class StaticNode(SlurmNode):
                 return True
             else:
                 if log_warn_if_unhealthy:
-                    logger.warning("Node state check: node %s in DRAINED, node state: %s", self, self.state_string)
+                    logger.warning(
+                        "Node state check: node %s in DRAINED and not within the replacement protection window, "
+                        "it is considered unhealthy and will be replaced, node state: %s",
+                        self,
+                        self.state_string,
+                    )
                 return False
         # Check to see if node is in DOWN, ignoring any node currently being replaced
         elif self.is_down() and consider_down_as_unhealthy:
             if self.is_being_replaced:
                 logger.debug(
-                    "Node state check: node %s in DOWN but is currently being replaced, ignoring. Node state: ",
+                    "Node state check: node %s in DOWN but is currently being replaced, ignoring, node state: %s",
                     self,
                     self.state_string,
                 )
                 return True
             else:
                 if log_warn_if_unhealthy:
-                    logger.warning("Node state check: node %s in DOWN, node state: %s", self, self.state_string)
+                    logger.warning(
+                        "Node state check: node %s in DOWN and not within the replacement protection window, "
+                        "it is considered unhealthy and will be replaced, node state: %s",
+                        self,
+                        self.state_string,
+                    )
                 return False
         return True
 
@@ -663,6 +702,7 @@ class DynamicNode(SlurmNode):
         slurmdstarttime=None,
         lastbusytime=None,
         reservation_name=None,
+        instance_id=None,
     ):
         """Initialize slurm node with attributes."""
         super().__init__(
@@ -676,6 +716,7 @@ class DynamicNode(SlurmNode):
             slurmdstarttime,
             lastbusytime=lastbusytime,
             reservation_name=reservation_name,
+            instance_id=instance_id,
         )
 
     def is_state_healthy(self, consider_drain_as_unhealthy, consider_down_as_unhealthy, log_warn_if_unhealthy=True):
@@ -730,7 +771,7 @@ class DynamicNode(SlurmNode):
                 self.state_string,
             )
             return True
-        # Dynamic node in DOWN+CLOUD+POWERED_DOWN+NOT_RESPONDING state
+        # Dynamic node in SLURM_SCONTROL_RESUME_FAILED_STATE.
         elif self.is_bootstrap_timeout():
             # We need to check if nodeaddr is set to avoid counting powering up nodes as bootstrap failure nodes during
             # cluster start/stop.

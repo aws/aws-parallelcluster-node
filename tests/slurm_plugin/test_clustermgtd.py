@@ -12,6 +12,7 @@
 
 import logging
 import os
+import subprocess
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import ANY, call
@@ -23,7 +24,7 @@ from assertpy import assert_that
 from slurm_plugin.clustermgtd import ClusterManager, ClustermgtdConfig, ComputeFleetStatus, ComputeFleetStatusManager
 from slurm_plugin.common import ScalingStrategy
 from slurm_plugin.console_logger import ConsoleLogger
-from slurm_plugin.fleet_manager import EC2Instance
+from slurm_plugin.fleet_manager import INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT, EC2Instance
 from slurm_plugin.slurm_resources import (
     EC2_HEALTH_STATUS_UNHEALTHY_STATES,
     EC2_INSTANCE_ALIVE_STATES,
@@ -67,6 +68,7 @@ class TestClustermgtdConfig:
                     # launch configs
                     "update_node_address": True,
                     "launch_max_batch_size": 500,
+                    "instance_info_retrieval_timeout": INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT,
                     # terminate configs
                     "terminate_max_batch_size": 1000,
                     "node_replacement_timeout": 1800,
@@ -107,6 +109,7 @@ class TestClustermgtdConfig:
                     # launch configs
                     "update_node_address": False,
                     "launch_max_batch_size": 1,
+                    "instance_info_retrieval_timeout": 200,
                     # terminate configs
                     "terminate_max_batch_size": 500,
                     "node_replacement_timeout": 10,
@@ -412,6 +415,7 @@ def test_get_ec2_instances(mocker):
         use_private_hostname=False,
         run_instances_overrides={},
         create_fleet_overrides={},
+        instance_info_retrieval_timeout=INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT,
         insufficient_capacity_timeout=600,
         fleet_config=FLEET_CONFIG,
         head_node_instance_id="i-instance-id",
@@ -636,6 +640,7 @@ def test_perform_health_check_actions(
         use_private_hostname=False,
         run_instances_overrides={},
         create_fleet_overrides={},
+        instance_info_retrieval_timeout=INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT,
         fleet_config=FLEET_CONFIG,
         insufficient_capacity_timeout=600,
         head_node_instance_id="i-instance-id",
@@ -816,7 +821,7 @@ def test_handle_health_check(
                 StaticNode("queue1-st-c5xlarge-11", "ip", "hostname", "IDLE+CLOUD", "queue1"),
                 StaticNode("queue1-st-c5xlarge-12", "ip", "hostname", "DOWN+CLOUD", "queue1"),
             ],
-            {"queue1-st-c5xlarge-2", "queue1-st-c5xlarge-6"},
+            {"queue1-st-c5xlarge-2", "queue1-st-c5xlarge-3", "queue1-st-c5xlarge-6"},
         )
     ],
     ids=["mixed"],
@@ -1169,6 +1174,7 @@ def test_handle_unhealthy_static_nodes(
         insufficient_capacity_timeout=600,
         run_instances_overrides={},
         create_fleet_overrides={},
+        instance_info_retrieval_timeout=INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT,
         compute_console_logging_enabled=output_enabled,
         compute_console_logging_max_sample_size=sample_size,
         compute_console_wait_time=1,
@@ -1492,6 +1498,7 @@ def test_terminate_orphaned_instances(
         node_replacement_timeout=1800,
         run_instances_overrides={},
         create_fleet_overrides={},
+        instance_info_retrieval_timeout=INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT,
         fleet_config=FLEET_CONFIG,
         head_node_instance_id="i-instance-id",
     )
@@ -1507,6 +1514,38 @@ def test_terminate_orphaned_instances(
         cluster_manager._instance_manager.delete_instances.assert_called_with(
             expected_instance_to_terminate, terminate_batch_size=4
         )
+
+
+def test_update_slurm_nodes_with_ec2_info_instance_id_matching():
+    """Test that _update_slurm_nodes_with_ec2_info matches by instance ID instead of IP."""
+    # Nodes with instance_id set (as would be after our change)
+    node1 = StaticNode(
+        "queue1-st-c5xlarge-1", "10.0.1.1", "queue1-st-c5xlarge-1", "IDLE+CLOUD", "queue1", instance_id="i-aaa111"
+    )
+    node2 = DynamicNode(
+        "queue1-dy-c5xlarge-2", "10.0.1.2", "queue1-dy-c5xlarge-2", "IDLE+CLOUD", "queue1", instance_id="i-bbb222"
+    )
+    # Node without instance_id (powered down, not yet assigned)
+    node3 = DynamicNode(
+        "queue1-dy-c5xlarge-3", "queue1-dy-c5xlarge-3", "queue1-dy-c5xlarge-3", "IDLE+CLOUD+POWER", "queue1"
+    )
+
+    # EC2 instances - one with full IP, one with missing IP (eventual consistency)
+    instance1 = EC2Instance("i-aaa111", "10.0.1.1", "hostname-1", {"10.0.1.1"}, "launch_time_1")
+    instance2 = EC2Instance("i-bbb222", "", "", set(), "launch_time_2")  # missing IP
+
+    nodes = [node1, node2, node3]
+    cluster_instances = [instance1, instance2]
+
+    ClusterManager._update_slurm_nodes_with_ec2_info(nodes, cluster_instances)
+
+    # Both instances should be matched by instance ID
+    assert_that(node1.instance).is_equal_to(instance1)
+    assert_that(instance1.slurm_node).is_equal_to(node1)
+    assert_that(node2.instance).is_equal_to(instance2)
+    assert_that(instance2.slurm_node).is_equal_to(node2)
+    # Node3 has no instance_id, should not be matched
+    assert_that(node3.instance).is_none()
 
 
 @pytest.mark.parametrize(
@@ -1732,18 +1771,18 @@ def test_manage_cluster(
             "default.conf",
             [
                 # This node fail scheduler state check and corresponding instance will be terminated and replaced
-                StaticNode("queue-st-c5xlarge-1", "ip-1", "hostname", "IDLE+CLOUD+DRAIN", "queue1"),
+                StaticNode("queue-st-c5xlarge-1", "ip-1", "hostname", "IDLE+CLOUD+DRAIN", "queue1", instance_id="i-1"),
                 # This node fail scheduler state check and node will be power_down
-                DynamicNode("queue-dy-c5xlarge-2", "ip-2", "hostname", "DOWN+CLOUD", "queue1"),
+                DynamicNode("queue-dy-c5xlarge-2", "ip-2", "hostname", "DOWN+CLOUD", "queue1", instance_id="i-2"),
                 # This node is good and should not be touched by clustermgtd
-                DynamicNode("queue-dy-c5xlarge-3", "ip-3", "hostname", "IDLE+CLOUD", "queue1"),
+                DynamicNode("queue-dy-c5xlarge-3", "ip-3", "hostname", "IDLE+CLOUD", "queue1", instance_id="i-3"),
                 # This node is in power_saving state but still has running backing instance, it should be terminated
                 DynamicNode("queue-dy-c5xlarge-6", "ip-6", "hostname", "IDLE+CLOUD+POWER", "queue1"),
                 # This node is in powering_down but still has no valid backing instance, no boto3 call
                 DynamicNode("queue-dy-c5xlarge-8", "ip-8", "hostname", "IDLE+CLOUD+POWERING_DOWN", "queue1"),
             ],
             [
-                StaticNode("queue-st-c5xlarge-4", "ip-4", "hostname", "IDLE+CLOUD", "queue2"),
+                StaticNode("queue-st-c5xlarge-4", "ip-4", "hostname", "IDLE+CLOUD", "queue2", instance_id="i-4"),
                 DynamicNode("queue-dy-c5xlarge-5", "ip-5", "hostname", "DOWN+CLOUD", "queue2"),
             ],
             [
@@ -1944,6 +1983,7 @@ def test_manage_cluster(
                     "DOWN+CLOUD",
                     "queue1",
                     slurmdstarttime=datetime(2020, 1, 1, tzinfo=timezone.utc),
+                    instance_id="i-1",
                 ),
                 DynamicNode(
                     "queue-dy-c5xlarge-2",
@@ -1952,6 +1992,7 @@ def test_manage_cluster(
                     "DOWN+CLOUD",
                     "queue1",
                     slurmdstarttime=datetime(2020, 1, 1, tzinfo=timezone.utc),
+                    instance_id="i-2",
                 ),
                 DynamicNode(
                     "queue-dy-c5xlarge-3",
@@ -1960,6 +2001,7 @@ def test_manage_cluster(
                     "IDLE+CLOUD",
                     "queue1",
                     slurmdstarttime=datetime(2020, 1, 1, tzinfo=timezone.utc),
+                    instance_id="i-3",
                 ),
             ],
             [
@@ -1970,6 +2012,7 @@ def test_manage_cluster(
                     "IDLE+CLOUD",
                     "queue2",
                     slurmdstarttime=datetime(2020, 1, 1, tzinfo=timezone.utc),
+                    instance_id="i-4",
                 ),
                 DynamicNode(
                     "queue-dy-c5xlarge-5",
@@ -2304,6 +2347,7 @@ class TestComputeFleetStatusManager:
     )
     def test_get_status(self, mocker, get_item_response, fallback, expected_status):
         check_command_output_mocked = mocker.patch("slurm_plugin.clustermgtd.check_command_output", autospec=True)
+        mocker.patch("retrying.time.sleep")
         compute_fleet_status_manager = ComputeFleetStatusManager()
 
         if get_item_response is Exception:
@@ -2312,7 +2356,38 @@ class TestComputeFleetStatusManager:
             check_command_output_mocked.return_value = get_item_response
         status = compute_fleet_status_manager.get_status(fallback)
         assert_that(status).is_equal_to(expected_status)
-        check_command_output_mocked.assert_called_once_with("get-compute-fleet-status.sh")
+        if get_item_response is Exception or get_item_response == "":
+            assert_that(check_command_output_mocked.call_count).is_equal_to(4)
+        else:
+            check_command_output_mocked.assert_called_once_with("get-compute-fleet-status.sh", log_error=False)
+
+    @pytest.mark.parametrize(
+        "failed_attempts, expected_status, expected_errors",
+        [
+            (0, ComputeFleetStatus.RUNNING, 0),
+            (2, ComputeFleetStatus.RUNNING, 0),
+            (4, ComputeFleetStatus.STOPPED, 1),
+        ],
+        ids=["no_failure", "transient_failure_recovered", "failure_not_recovered"],
+    )
+    def test_get_status_logs_errors_only_once_retries_are_exhausted(
+        self, mocker, caplog, failed_attempts, expected_status, expected_errors
+    ):
+        caplog.set_level(logging.ERROR)
+        # subprocess.run is patched instead of check_command_output, so that the error logging performed by
+        # _run_command on command failure is exercised as well.
+        command_results = [
+            subprocess.CalledProcessError(1, "get-compute-fleet-status.sh", output="ERROR")
+            for _ in range(failed_attempts)
+        ] + [SimpleNamespace(stdout='{"status": "RUNNING"}')]
+        subprocess_run_mocked = mocker.patch("subprocess.run", autospec=True, side_effect=command_results)
+        mocker.patch("retrying.time.sleep")
+
+        status = ComputeFleetStatusManager().get_status(fallback=ComputeFleetStatus.STOPPED)
+
+        assert_that(status).is_equal_to(expected_status)
+        assert_that(subprocess_run_mocked.call_count).is_equal_to(min(failed_attempts + 1, 4))
+        assert_that(caplog.records).is_length(expected_errors)
 
     @pytest.mark.parametrize(
         "desired_status, update_item_response",
@@ -2385,6 +2460,7 @@ def test_handle_successfully_launched_nodes(
         terminate_down_nodes=True,
         run_instances_overrides={},
         create_fleet_overrides={},
+        instance_info_retrieval_timeout=INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT,
         fleet_config=FLEET_CONFIG,
         head_node_instance_id="i-instance-id",
         ec2_instance_missing_max_count=0,
@@ -3533,6 +3609,13 @@ def test_reset_timeout_expired_compute_resources(
     assert_that(cluster_manager._insufficient_capacity_compute_resources).is_equal_to(
         expected_insufficient_capacity_compute_resources
     )
+
+    if expected_insufficient_capacity_compute_resources:
+        assert (
+            "compute resources will be reset after insufficient capacity timeout (20 seconds) expired. "
+            "Check the slurm_resume log for EC2 error codes."
+        ) in caplog.text
+
     if expected_power_save_node_list:
         power_save_mock.assert_called_with(
             expected_power_save_node_list, reason="Enabling node since insufficient capacity timeout expired"
@@ -3926,6 +4009,45 @@ def test_set_ice_compute_resources_to_down(
             False,
             True,  # disable_capacity_blocks_management
         ),
+        # User-created maintenance reservation: a DOWN node in MAINTENANCE+RESERVED that is NOT
+        # tracked by CapacityBlockManager (not in reserved_nodenames) should still be considered
+        # unhealthy and enter the replacement flow.
+        (
+            [
+                # Node in user-created maintenance reservation - not tracked as CB reserved
+                StaticNode(
+                    "queue1-st-c5xlarge-1",
+                    "ip-1",
+                    "hostname",
+                    "DOWN+CLOUD+MAINTENANCE+RESERVED",
+                    "queue1",
+                ),
+                # Node in CB maintenance reservation - tracked as CB reserved
+                StaticNode(
+                    "queue1-st-c5xlarge-2",
+                    "ip-2",
+                    "hostname",
+                    "DOWN+CLOUD+MAINTENANCE+RESERVED",
+                    "queue1",
+                    reservation_name="cr-123456",
+                ),
+            ],
+            ["queue1-st-c5xlarge-2"],  # reserved_nodenames (only CB node)
+            [],  # expected_unhealthy_dynamic_nodes
+            [
+                StaticNode(
+                    "queue1-st-c5xlarge-1",
+                    "ip-1",
+                    "hostname",
+                    "DOWN+CLOUD+MAINTENANCE+RESERVED",
+                    "queue1",
+                ),
+            ],  # expected_unhealthy_static_nodes (user maintenance node enters replacement)
+            [False],  # unhealthy_static_node_backing_instance_valid
+            {},  # expected_ice_compute_resources_and_nodes_map
+            False,  # disable_nodes_on_insufficient_capacity
+            False,  # disable_capacity_blocks_management
+        ),
     ],
 )
 @pytest.mark.usefixtures(
@@ -4105,3 +4227,49 @@ def test_find_active_nodes(partitions_name_map, expected_nodelist):
     """Unit test for the `ClusterManager._find_active_nodes()` method."""
     result_nodelist = ClusterManager._find_active_nodes(partitions_name_map)
     assert_that(result_nodelist).is_equal_to(expected_nodelist)
+
+
+@pytest.mark.parametrize(
+    "write_heartbeat_file_succeeds, expect_heartbeat_event_published",
+    [
+        pytest.param(True, True, id="When heartbeat file is written, heartbeat event is written"),
+        pytest.param(False, False, id="When heartbeat file is not written, heartbeat event is not written"),
+    ],
+)
+@pytest.mark.usefixtures(
+    "initialize_instance_manager_mock", "initialize_executor_mock", "initialize_console_logger_mock"
+)
+def test_heartbeat_reporting(write_heartbeat_file_succeeds, expect_heartbeat_event_published, mocker, tmp_path):
+    """Test that heartbeat event is published only when file write succeeds."""
+    from slurm_plugin.common import TIMESTAMP_FORMAT
+
+    heartbeat_file_path = str(tmp_path / "heartbeat")
+    mock_sync_config = SimpleNamespace(
+        heartbeat_file_path=heartbeat_file_path,
+        insufficient_capacity_timeout=600,
+        cluster_name="test-cluster",
+        head_node_instance_id="i-instance-id",
+        region="us-east-2",
+        boto3_config=None,
+        fleet_config={},
+    )
+
+    cluster_manager = ClusterManager(mock_sync_config)
+    mock_event_publisher = mocker.patch.object(cluster_manager, "_event_publisher")
+
+    if write_heartbeat_file_succeeds:
+        cluster_manager._write_timestamp_to_file()
+        heartbeat_file = tmp_path / "heartbeat"
+        assert_that(heartbeat_file.exists()).is_true()
+    else:
+        mocker.patch("os.open", side_effect=OSError("Mocked write failure"))
+        with pytest.raises(OSError):
+            cluster_manager._write_timestamp_to_file()
+
+    if expect_heartbeat_event_published:
+        mock_event_publisher.publish_heartbeat_event.assert_called_once()
+        event_timestamp = mock_event_publisher.publish_heartbeat_event.call_args[0][0]
+        assert_that(event_timestamp).is_instance_of(datetime)
+        assert_that(event_timestamp.strftime(TIMESTAMP_FORMAT)).is_equal_to(heartbeat_file.read_text())
+    else:
+        mock_event_publisher.publish_heartbeat_event.assert_not_called()

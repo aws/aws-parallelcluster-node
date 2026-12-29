@@ -21,6 +21,7 @@ import botocore
 import pytest
 import slurm_plugin
 from assertpy import assert_that
+from botocore.exceptions import ClientError
 from slurm_plugin.common import ScalingStrategy
 from slurm_plugin.fleet_manager import EC2Instance, LaunchInstancesError
 from slurm_plugin.instance_manager import (
@@ -459,7 +460,7 @@ class TestInstanceManager:
                 instance_manager._update_dns_hostnames(assigned_nodes)
                 assert_that(caplog.text).contains("Empty DNS domain name or hosted zone configuration parameter")
         if expected_failure:
-            with pytest.raises(Exception, match=""):
+            with pytest.raises(HostnameDnsStoreError):
                 instance_manager._update_dns_hostnames(assigned_nodes)
         else:
             instance_manager._update_dns_hostnames(assigned_nodes)
@@ -907,6 +908,7 @@ class TestInstanceManager:
                     generate_error=False,
                 ),
                 [
+                    EC2Instance("i-1", "", "", set(), datetime(2020, 1, 1, tzinfo=timezone.utc)),
                     EC2Instance("i-2", "ip-2", "hostname", {"ip-2"}, datetime(2020, 1, 1, tzinfo=timezone.utc)),
                 ],
                 False,
@@ -3106,7 +3108,7 @@ class TestJobLevelScalingInstanceManager:
                 [],
                 False,
                 None,
-                call(["queue1-st-c5xlarge-1"], nodeaddrs=[], nodehostnames=None),
+                call(["queue1-st-c5xlarge-1"], nodeaddrs=[], nodehostnames=None, instance_ids=[]),
                 None,
             ),
             (
@@ -3114,7 +3116,7 @@ class TestJobLevelScalingInstanceManager:
                 [EC2Instance("id-1", "ip-1", "hostname-1", {"ip-1"}, "some_launch_time")],
                 False,
                 None,
-                call(["queue1-st-c5xlarge-1"], nodeaddrs=["ip-1"], nodehostnames=None),
+                call(["queue1-st-c5xlarge-1"], nodeaddrs=["ip-1"], nodehostnames=None, instance_ids=["id-1"]),
                 None,
             ),
             (
@@ -3122,7 +3124,7 @@ class TestJobLevelScalingInstanceManager:
                 [EC2Instance("id-1", "ip-1", "hostname-1", {"ip-1"}, "some_launch_time")],
                 True,
                 None,
-                call(["queue1-st-c5xlarge-1"], nodeaddrs=["ip-1"], nodehostnames=["hostname-1"]),
+                call(["queue1-st-c5xlarge-1"], nodeaddrs=["ip-1"], nodehostnames=["hostname-1"], instance_ids=["id-1"]),
                 None,
             ),
             (
@@ -3130,7 +3132,7 @@ class TestJobLevelScalingInstanceManager:
                 [EC2Instance("id-1", "ip-1", "hostname-1", {"ip-1"}, "some_launch_time")],
                 True,
                 subprocess.CalledProcessError(1, "command"),
-                call(["queue1-st-c5xlarge-1"], nodeaddrs=["ip-1"], nodehostnames=["hostname-1"]),
+                call(["queue1-st-c5xlarge-1"], nodeaddrs=["ip-1"], nodehostnames=["hostname-1"], instance_ids=["id-1"]),
                 NodeAddrUpdateError(),
             ),
             (
@@ -3141,7 +3143,12 @@ class TestJobLevelScalingInstanceManager:
                 ],
                 False,
                 None,
-                call(["queue1-st-c5xlarge-1", "queue1-st-c5xlarge-2"], nodeaddrs=["ip-1", "ip-2"], nodehostnames=None),
+                call(
+                    ["queue1-st-c5xlarge-1", "queue1-st-c5xlarge-2"],
+                    nodeaddrs=["ip-1", "ip-2"],
+                    nodehostnames=None,
+                    instance_ids=["id-1", "id-2"],
+                ),
                 None,
             ),
         ],
@@ -4026,6 +4033,137 @@ class TestJobLevelScalingInstanceManager:
 
         assert_that(instances_launched).is_equal_to(expected_instances_launched)
         assert_that(instance_manager.failed_nodes).is_equal_to(expected_failed_nodes)
+
+    def test_launch_instances_reports_throttling_not_insufficient_capacity(self, mocker, instance_manager):
+        """A throttled CreateFleet must not be recorded as insufficient capacity, which would fail over.
+
+        CreateFleet reports one error per launch template override, so the throttling entry comes with a
+        generic entry for every other override.
+        """
+        mocker.patch("time.sleep")
+        mocker.patch(
+            "slurm_plugin.fleet_manager.create_fleet",
+            return_value={
+                "Instances": [],
+                "Errors": [{"ErrorCode": "RequestLimitExceeded", "ErrorMessage": "Request limit exceeded."}]
+                + [
+                    {
+                        "ErrorCode": "UnfulfillableCapacity",
+                        "ErrorMessage": "Failed to fulfill capacity. Please review errors in the response.",
+                    }
+                ]
+                * 29,
+                "ResponseMetadata": {"RequestId": "1234-abcde"},
+            },
+        )
+
+        instance_manager._launch_instances(
+            job=None,
+            nodes_to_launch={"queue2": {"fleet-ondemand": ["queue2-dy-fleet-ondemand-1"]}},
+            launch_batch_size=1,
+            scaling_strategy=ScalingStrategy.BEST_EFFORT,
+        )
+
+        assert_that(instance_manager.failed_nodes).is_equal_to({"RequestLimitExceeded": {"queue2-dy-fleet-ondemand-1"}})
+
+    def test_launch_instances_reports_blocking_error_instead_of_retrying_throttling(self, mocker, instance_manager):
+        """A cause that fails every pool alike is recorded instead of waiting for the rate limit to refill."""
+        mocker.patch("time.sleep")
+        mocker.patch(
+            "slurm_plugin.fleet_manager.create_fleet",
+            return_value={
+                "Instances": [],
+                "Errors": [
+                    {"ErrorCode": "RequestLimitExceeded", "ErrorMessage": "Request limit exceeded."},
+                    {"ErrorCode": "VcpuLimitExceeded", "ErrorMessage": "vCPU limit"},
+                ]
+                + [
+                    {
+                        "ErrorCode": "UnfulfillableCapacity",
+                        "ErrorMessage": "Failed to fulfill capacity. Please review errors in the response.",
+                    }
+                ]
+                * 28,
+                "ResponseMetadata": {"RequestId": "1234-abcde"},
+            },
+        )
+
+        instance_manager._launch_instances(
+            job=None,
+            nodes_to_launch={"queue2": {"fleet-ondemand": ["queue2-dy-fleet-ondemand-1"]}},
+            launch_batch_size=1,
+            scaling_strategy=ScalingStrategy.BEST_EFFORT,
+        )
+
+        assert_that(instance_manager.failed_nodes).is_equal_to({"VcpuLimitExceeded": {"queue2-dy-fleet-ondemand-1"}})
+
+    @staticmethod
+    def _mock_run_instances_with_network_interfaces(mocker, network_interfaces_per_instance, max_per_request=5000):
+        """Mock RunInstances rejecting requests over the network interfaces per request limit, like EC2 does."""
+        requested_counts = []
+
+        def _run_instances(region, boto3_config, run_instances_kwargs):
+            count = run_instances_kwargs["MaxCount"]
+            requested_counts.append(count)
+            if network_interfaces_per_instance > max_per_request or count * network_interfaces_per_instance > (
+                max_per_request
+            ):
+                raise ClientError(
+                    {"Error": {"Code": "AttachmentLimitExceeded", "Message": "exceeds the maximum allowed limit"}},
+                    "RunInstances",
+                )
+            first_id = sum(requested_counts[:-1])
+            return {
+                "Instances": [
+                    {
+                        "InstanceId": f"i-{first_id + index}",
+                        "PrivateIpAddress": f"ip.{first_id + index}",
+                        "PrivateDnsName": f"ip-{first_id + index}",
+                        "NetworkInterfaces": [],
+                        "LaunchTime": datetime(2020, 1, 1, tzinfo=timezone.utc),
+                    }
+                    for index in range(count)
+                ]
+            }
+
+        mocker.patch("slurm_plugin.fleet_manager.run_instances", side_effect=_run_instances)
+        return requested_counts
+
+    @pytest.mark.parametrize("scaling_strategy", [ScalingStrategy.BEST_EFFORT, ScalingStrategy.ALL_OR_NOTHING])
+    def test_launch_instances_splits_batch_over_interfaces_limit(self, mocker, instance_manager, scaling_strategy):
+        """A batch over the network interfaces per request limit is launched again in smaller batches."""
+        requested_counts = self._mock_run_instances_with_network_interfaces(mocker, network_interfaces_per_instance=17)
+        node_list = [f"queue1-st-c5xlarge-{index}" for index in range(1, 601)]
+
+        instances_launched = instance_manager._launch_instances(
+            job=None,
+            nodes_to_launch={"queue1": {"c5xlarge": node_list}},
+            launch_batch_size=500,
+            scaling_strategy=scaling_strategy,
+        )
+
+        # 500 x 17 = 8500 fails; the batch and the remaining 100 nodes are relaunched in batches of 250 (4250)
+        assert_that(requested_counts).is_equal_to([500, 250, 250, 100])
+        assert_that(instances_launched["queue1"]["c5xlarge"]).is_length(600)
+        assert_that(instance_manager.failed_nodes).is_empty()
+
+    def test_launch_instances_stops_splitting_when_single_instance_exceeds_limit(self, mocker, instance_manager):
+        """An instance alone over the limit fails its nodes with the EC2 error code; small batches are not split."""
+        requested_counts = self._mock_run_instances_with_network_interfaces(
+            mocker, network_interfaces_per_instance=17, max_per_request=16
+        )
+        node_list = [f"queue1-st-c5xlarge-{index}" for index in range(1, 501)]
+
+        instance_manager._launch_instances(
+            job=None,
+            nodes_to_launch={"queue1": {"c5xlarge": node_list}},
+            launch_batch_size=500,
+            scaling_strategy=ScalingStrategy.BEST_EFFORT,
+        )
+
+        # Batches of 50 nodes or fewer are not split: 4 splits down to 32, then the 500 nodes in batches of 32
+        assert_that(requested_counts).is_equal_to([500, 250, 125, 63] + [32] * 15 + [20])
+        assert_that(instance_manager.failed_nodes).is_equal_to({"AttachmentLimitExceeded": set(node_list)})
 
     @pytest.mark.parametrize(
         "job_list, launch_batch_size, assign_node_batch_size, update_node_address, "

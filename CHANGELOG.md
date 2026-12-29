@@ -3,6 +3,67 @@ aws-parallelcluster-node CHANGELOG
 
 This file is used to list changes made in each version of the aws-parallelcluster-node package.
 
+3.16.4
+------
+
+**BUG FIXES**
+- Fix compute nodes with many network interfaces failing to launch in large numbers, by halving the RunInstances
+  batch size and retrying when EC2 rejects a request for exceeding its network interface limit.
+
+3.16.3
+------
+
+**BUG FIXES**
+- Fix dynamic nodes getting stuck in `COMPLETING` state indefinitely, holding their jobs, when the backing instance
+  of a node with jobs is terminated and its private IP is reused by another compute node.
+
+3.16.2
+------
+
+**BUG FIXES**
+- Fix EC2 throttling during compute node launch not being retried and being reported as insufficient capacity
+  when using multiple instance types or multiple subnets.
+- Fix ParallelCluster treating `key=value` text in the `Comment` and `Extra` fields of Slurm nodes and reservations
+  as actual properties.
+
+3.16.1
+------
+
+**CHANGES**
+- There were no changes for this version.
+
+3.16.0
+------
+
+**ENHANCEMENTS**
+- Mitigate the impact of transient IMDS failures during compute fleet status retrieval.
+
+**BUG FIXES**
+- Fix clustermgtd failing to detect compute node bootstrap timeouts, which prevented the cluster from entering protected mode.
+- Fix an issue where compute nodes are replaced when launching a large number of nodes due to eventual consistency.
+- Fix a race condition where a fleet start was not enough to exit protected mode.
+  This race condition is triggered when a fleet stop is issued on a fleet transitioning into protected mode while some of its nodes are powering up.
+- Fix an issue where static nodes in a maintenance reservation enter a terminate/relaunch loop when being replaced.
+
+3.15.0
+------
+
+**CHANGES**
+- Direct users to slurm_resume log to see EC2 error codes if no instances are launched.
+- Emit clustermgtd heartbeat as a structured event to CloudWatch Logs for metric filter-based monitoring.
+
+3.14.2
+------
+
+**CHANGES**
+- There were no changes for this version.
+
+3.14.1
+------
+
+**CHANGES**
+- There were no changes for this version.
+
 3.14.0
 ------
 

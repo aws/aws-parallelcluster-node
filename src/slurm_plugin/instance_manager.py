@@ -25,7 +25,11 @@ from common.ec2_utils import get_private_ip_address_and_dns_name
 from common.schedulers.slurm_commands import get_nodes_info, update_nodes
 from common.utils import grouper, setup_logging_filter
 from slurm_plugin.common import ComputeInstanceDescriptor, ScalingStrategy, log_exception, print_with_count
-from slurm_plugin.fleet_manager import EC2Instance, FleetManagerFactory
+from slurm_plugin.fleet_manager import (
+    INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT,
+    EC2Instance,
+    FleetManagerFactory,
+)
 from slurm_plugin.slurm_resources import (
     EC2_HEALTH_STATUS_UNHEALTHY_STATES,
     EC2_INSTANCE_ALIVE_STATES,
@@ -44,6 +48,18 @@ logger = logging.getLogger(__name__)
 # Corresponds to MaxResults in describe_instances and describe_instance_status API
 BOTO3_PAGINATION_PAGE_SIZE = 1000
 BOTO3_MAX_BATCH_SIZE = 50
+
+# RunInstances rejects a request launching more network interfaces than allowed (MaxCount multiplied by the network
+# interfaces of each instance) with this code, launching nothing. Instance types with many network interfaces
+# (e.g. p6-b300 with 17) hit it with the default launch batch size, so the batch is split and launched again.
+REQUEST_ATTACHMENT_LIMIT_ERROR_CODE = "AttachmentLimitExceeded"
+
+
+def _get_launch_error_code(exception):
+    """Return the EC2 error code of a failed launch, None if it is unknown."""
+    if isinstance(exception, ClientError):
+        return exception.response.get("Error", {}).get("Code")
+    return getattr(exception, "code", None)
 
 
 class HostnameTableStoreError(Exception):
@@ -85,6 +101,7 @@ class InstanceManager:
         run_instances_overrides: dict = None,
         create_fleet_overrides: dict = None,
         job_level_scaling: bool = False,
+        instance_info_retrieval_timeout: int = INSTANCE_INFO_RETRIEVAL_TIMEOUT_DEFAULT,
     ):
         """Initialize InstanceLauncher with required attributes."""
         self._region = region
@@ -101,6 +118,7 @@ class InstanceManager:
         self._fleet_config = fleet_config
         self._run_instances_overrides = run_instances_overrides or {}
         self._create_fleet_overrides = create_fleet_overrides or {}
+        self._instance_info_retrieval_timeout = instance_info_retrieval_timeout
         self._boto3_resource_factory = lambda resource_name: boto3.session.Session().resource(
             resource_name, region_name=region, config=boto3_config
         )
@@ -262,7 +280,8 @@ class InstanceManager:
         """
         Get instances that are associated with the cluster.
 
-        Instances without all the info set are ignored and not returned
+        Instances with missing info (e.g. PrivateIpAddress due to EC2 eventual consistency) are kept with
+        empty IP fields so that clustermgtd can still match them to Slurm nodes by instance ID.
         """
         ec2_client = boto3.client("ec2", region_name=self._region, config=self._boto3_config)
         paginator = ec2_client.get_paginator("describe_instances")
@@ -290,11 +309,16 @@ class InstanceManager:
                     )
                 )
             except Exception as e:
+                # Keep the instance with empty IP info so it can still be matched by instance ID in clustermgtd.
                 logger.warning(
-                    "Ignoring instance %s because not all EC2 info are available, exception: %s, message: %s",
+                    "Incomplete EC2 info for instance %s, keeping it for instance-ID matching, "
+                    "exception: %s, message: %s",
                     instance_info["InstanceId"],
                     type(e).__name__,
                     e,
+                )
+                instances.append(
+                    EC2Instance(instance_info["InstanceId"], "", "", set(), instance_info.get("LaunchTime"))
                 )
 
         return instances
@@ -936,7 +960,9 @@ class InstanceManager:
 
                     fleet_manager = self._get_fleet_manager(all_or_nothing_batch, compute_resource, queue)
 
-                    for batch_nodes in grouper(slurm_node_list, launch_batch_size):
+                    pending_batches = list(grouper(slurm_node_list, launch_batch_size))
+                    while pending_batches:
+                        batch_nodes = pending_batches.pop(0)
                         try:
                             launched_ec2_instances = self._launch_ec2_instances(
                                 batch_nodes, compute_resource, fleet_manager, instances_launched, job, queue
@@ -950,16 +976,28 @@ class InstanceManager:
                                 # This path handle the CreateFleet case, which doesn't fail when no capacity is returned
                                 return instances_launched
                         except (ClientError, Exception) as e:
+                            error_code = _get_launch_error_code(e)
+                            if error_code == REQUEST_ATTACHMENT_LIMIT_ERROR_CODE and len(batch_nodes) > 50:
+                                # Nothing was launched: retry this and the remaining batches at half the size
+                                split_batch_size = (len(batch_nodes) + 1) // 2
+                                logger.warning(
+                                    "Launch request for nodes %s exceeded the network interfaces allowed in a single "
+                                    "request, retrying in batches of %s nodes",
+                                    print_with_count(batch_nodes),
+                                    split_batch_size,
+                                )
+                                remaining_nodes = [node for batch in [batch_nodes, *pending_batches] for node in batch]
+                                pending_batches = list(grouper(remaining_nodes, split_batch_size))
+                                continue
+
                             logger.error(
                                 "Encountered exception when launching instances for nodes %s: %s",
                                 print_with_count(batch_nodes),
                                 e,
                             )
                             update_failed_nodes_parameters = {"nodeset": set(batch_nodes)}
-                            if isinstance(e, ClientError):
-                                update_failed_nodes_parameters["error_code"] = e.response.get("Error", {}).get("Code")
-                            elif isinstance(e, Exception) and hasattr(e, "code"):
-                                update_failed_nodes_parameters["error_code"] = e.code
+                            if error_code is not None:
+                                update_failed_nodes_parameters["error_code"] = error_code
                             self._update_failed_nodes(**update_failed_nodes_parameters)
 
                             if job and all_or_nothing_batch:
@@ -1008,6 +1046,7 @@ class InstanceManager:
             all_or_nothing=all_or_nothing_batch,
             run_instances_overrides=self._run_instances_overrides,
             create_fleet_overrides=self._create_fleet_overrides,
+            instance_info_retrieval_timeout=self._instance_info_retrieval_timeout,
         )
         return fleet_manager
 
@@ -1077,6 +1116,7 @@ class InstanceManager:
                 slurm_nodes,
                 nodeaddrs=[instance.private_ip for instance in launched_instances],
                 nodehostnames=node_hostnames,
+                instance_ids=[instance.id for instance in launched_instances],
             )
             logger.info(
                 "Nodes are now configured with instances %s",
