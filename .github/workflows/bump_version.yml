@@ -28,7 +28,7 @@ jobs:
           exit 1
         fi
         echo "Version format validated: ${{ inputs.pcluster-version }}"
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v7
       with:
         fetch-depth: 0
         ref: ${{ inputs.branch }}
