@@ -3,6 +3,13 @@ aws-parallelcluster-node CHANGELOG
 
 This file is used to list changes made in each version of the aws-parallelcluster-node package.
 
+3.16.4
+------
+
+**BUG FIXES**
+- Fix compute nodes with many network interfaces failing to launch in large numbers, by halving the RunInstances
+  batch size and retrying when EC2 rejects a request for exceeding its network interface limit.
+
 3.16.3
 ------
 

@@ -1,1 +1,14 @@
 *       @aws/aws-parallelcluster-admins @aws/aws-parallelcluster-maintainers
+
+# The rules below have owners intentionally left empty so that
+# Dependabot pull requests do not require a code-owner review and can be
+# auto-merged on CI success.
+/requirements.txt
+/setup.py
+/.github/workflows/bump_version.yml
+/.github/workflows/changelog_enforcer.yml
+/.github/workflows/cherry-pick-to-branch.yml
+/.github/workflows/ci.yml
+/.github/workflows/codeql-analysis.yml
+/.github/workflows/security_exclusions_checker.yml
+/.github/workflows/unsafe_patterns_checker.yml
