@@ -460,7 +460,7 @@ class TestInstanceManager:
                 instance_manager._update_dns_hostnames(assigned_nodes)
                 assert_that(caplog.text).contains("Empty DNS domain name or hosted zone configuration parameter")
         if expected_failure:
-            with pytest.raises(Exception, match=""):
+            with pytest.raises(HostnameDnsStoreError):
                 instance_manager._update_dns_hostnames(assigned_nodes)
         else:
             instance_manager._update_dns_hostnames(assigned_nodes)
