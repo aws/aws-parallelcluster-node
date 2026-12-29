@@ -3,7 +3,29 @@
 
 version: 2
 updates:
+  # The skip-changelog-update label prevents the changelog enforcer from blocking these pull requests.
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
       interval: "daily"
+    labels:
+      - "dependencies"
+      - "skip-changelog-update"
+
+  # GitHub Actions require to scan the directory / by design.
+  # Ref: https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#directories-or-directory--
+  #
+  # All actions are grouped into a single pull request.
+  # The skip-changelog-update label prevents the changelog enforcer from blocking these pull requests.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "skip-changelog-update"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
