@@ -1134,7 +1134,7 @@ def test_get_slurm_nodes_argument_validation(
         )
 
         _get_slurm_nodes(states=states, partition_name=partition_name, command_timeout=10)
-        check_command_output_mocked.assert_called_with(expected_command, timeout=10, shell=True)
+        check_command_output_mocked.assert_called_with(expected_command, timeout=10, shell=True, ignore_stderr=True)
 
 
 @pytest.mark.parametrize(
@@ -1191,7 +1191,7 @@ def test_get_slurm_nodes(
     mapping_instance.get_partition_nodelist_mapping = mocker.MagicMock(return_value=partition_nodelist_mapping)
     check_command_output_mocked = mocker.patch("common.schedulers.slurm_commands.check_command_output", autospec=True)
     _get_slurm_nodes(states=states, partition_name=partition_name, command_timeout=10)
-    check_command_output_mocked.assert_called_with(expected_command, timeout=10, shell=True)
+    check_command_output_mocked.assert_called_with(expected_command, timeout=10, shell=True, ignore_stderr=True)
 
 
 @pytest.mark.parametrize(
@@ -1226,7 +1226,7 @@ def test_get_all_partition_nodes(
             autospec=True,
         )
         _get_all_partition_nodes(partition_name, cmd_timeout)
-        check_command_output_mocked.assert_called_with(run_command_call, timeout=30, shell=True)
+        check_command_output_mocked.assert_called_with(run_command_call, timeout=30, shell=True, ignore_stderr=True)
 
 
 @pytest.mark.parametrize(

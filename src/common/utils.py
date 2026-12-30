@@ -87,7 +87,14 @@ def load_module(module):
 
 
 def check_command_output(
-    command, env=None, raise_on_error=True, execute_as_user=None, log_error=True, timeout=60, shell=False
+    command,
+    env=None,
+    raise_on_error=True,
+    execute_as_user=None,
+    log_error=True,
+    timeout=60,
+    shell=False,
+    ignore_stderr=False,
 ):
     """
     Execute shell command and retrieve command output.
@@ -101,6 +108,7 @@ def check_command_output(
     :param raise_on_error: True to raise subprocess.CalledProcessError on errors
     :param execute_as_user: the user executing the command
     :param log_error: control whether to log or not an error
+    :param ignore_stderr: True to return stdout only. What the command writes to stderr is logged as a warning
     :return: the command output
     :raise: subprocess.CalledProcessError if the command fails
     """
@@ -118,7 +126,7 @@ def check_command_output(
             timeout=timeout,
             check=True,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE if ignore_stderr else subprocess.STDOUT,
             encoding="utf-8",
             shell=shell,  # nosec B602
         ),
@@ -128,6 +136,9 @@ def check_command_output(
         execute_as_user,
         log_error,
     )
+
+    if ignore_stderr and getattr(result, "stderr", None):
+        log.warning("Command %s wrote to stderr: %s", command, result.stderr.rstrip())
 
     return result.stdout if hasattr(result, "stdout") else ""
 

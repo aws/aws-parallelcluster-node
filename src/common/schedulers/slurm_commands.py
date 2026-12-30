@@ -515,7 +515,10 @@ def _get_all_partition_nodes(partition_name, command_timeout=DEFAULT_GET_INFO_CO
     validate_subprocess_argument(partition_name)
 
     show_all_nodes_command = f"{SINFO} -h -p {partition_name} -o %N"
-    return check_command_output(show_all_nodes_command, timeout=command_timeout, shell=True).strip()  # nosec B604
+    # stderr is ignored because sinfo can exit 0 and still print an error, which is not part of the node list
+    return check_command_output(
+        show_all_nodes_command, timeout=command_timeout, shell=True, ignore_stderr=True
+    ).strip()  # nosec B604
 
 
 def _get_slurm_nodes(states=None, partition_name=None, command_timeout=DEFAULT_GET_INFO_COMMAND_TIMEOUT):
@@ -528,7 +531,10 @@ def _get_slurm_nodes(states=None, partition_name=None, command_timeout=DEFAULT_G
         sinfo_command += f" -t {states}"
     # Every node is print on a separate line
     # It's safe to use the function affected by B604 since the command is fully built in this code
-    return check_command_output(sinfo_command, timeout=command_timeout, shell=True).splitlines()  # nosec B604
+    # stderr is ignored because sinfo can exit 0 and still print an error, which is not a node name
+    return check_command_output(
+        sinfo_command, timeout=command_timeout, shell=True, ignore_stderr=True
+    ).splitlines()  # nosec B604
 
 
 def _parse_nodes_info(node_records: List[Dict[str, str]]) -> List[SlurmNode]:
