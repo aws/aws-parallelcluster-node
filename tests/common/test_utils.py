@@ -174,6 +174,22 @@ def test_read_json(mocker, raw_input, default, expected_output, expected_excepti
         assert_that(caplog.text).contains("Unable to read file")
 
 
+@pytest.mark.parametrize(
+    "ignore_stderr, expected_output, expected_warning",
+    [
+        (False, "node-1\nan error\n", False),
+        (True, "node-1\n", True),
+    ],
+)
+def test_check_command_output_ignore_stderr(ignore_stderr, expected_output, expected_warning, caplog):
+    caplog.set_level(logging.WARNING)
+
+    output = utils.check_command_output("echo node-1; echo 'an error' >&2", shell=True, ignore_stderr=ignore_stderr)
+
+    assert_that(output).is_equal_to(expected_output)
+    assert_that("wrote to stderr: an error" in caplog.text).is_equal_to(expected_warning)
+
+
 def test_custom_filter(caplog):
     logger = logging.getLogger(__name__)
     caplog.set_level(logging.INFO)

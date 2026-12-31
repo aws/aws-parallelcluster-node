@@ -3,6 +3,13 @@ aws-parallelcluster-node CHANGELOG
 
 This file is used to list changes made in each version of the aws-parallelcluster-node package.
 
+3.17.0
+------
+
+**BUG FIXES**
+- Fix the start/stop of the compute fleet, which used to fail when a Slurm partition has an invalid setting that
+  Slurm ignores.
+
 3.16.4
 ------
 
